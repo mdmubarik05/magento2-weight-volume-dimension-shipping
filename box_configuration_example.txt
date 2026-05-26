@@ -1,0 +1,21 @@
+# Box Configuration Example
+# Copy and paste this into the "Box Configuration" field in Magento Admin
+# Format: BoxName|LxWxH|Weight
+
+Small Box|30x30x30|25
+Large Box|55x55x55|70
+Small Pallet|120x120x150|500
+Large Pallet|120x120x180|1000
+
+# Alternative naming conventions you can use:
+# caja_chica|30x30x30|25
+# caja_grande|55x55x55|70
+# pallet_chico|120x120x150|500
+# pallet_grande|120x120x180|1000
+
+# Notes:
+# - Use 'x' or 'X' to separate dimensions
+# - Weight should be in kg
+# - Dimensions should be in cm
+# - One box per line
+# - No extra spaces around the '|' separator

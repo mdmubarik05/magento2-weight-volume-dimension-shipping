@@ -1,0 +1,72 @@
+<?xml version="1.0" ?>
+<config xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="urn:magento:module:Magento_Config:etc/system_file.xsd">
+	<system>
+		<section id="carriers" sortOrder="1000" showInWebsite="1" showInStore="1" showInDefault="1" translate="label">
+			<group id="WeightVolumeDimensionShipping" sortOrder="10" showInWebsite="1" showInStore="1" showInDefault="1" translate="label">
+				<label>Mubarik Shipping</label>
+				<field id="active" type="select" sortOrder="10" showInWebsite="1" showInStore="1" showInDefault="1" translate="label">
+					<label>Enabled</label>
+					<source_model>Magento\Config\Model\Config\Source\Yesno</source_model>
+				</field>
+				<field id="name" type="text" sortOrder="20" showInWebsite="1" showInStore="1" showInDefault="1" translate="label">
+					<label>Method Name</label>
+				</field>
+				<!-- <field id="price" type="text" sortOrder="31" showInWebsite="1" showInStore="1" showInDefault="1" translate="label">
+					<label>Price</label>
+					<validate>validate-number validate-zero-or-greater</validate>
+				</field> -->
+				<field id="sort_order" type="text" sortOrder="40" showInWebsite="1" showInStore="1" showInDefault="1" translate="label">
+					<label>Sort Order</label>
+				</field>
+				<field id="title" type="text" sortOrder="21" showInWebsite="1" showInStore="1" showInDefault="1" translate="label">
+					<label>Title</label>
+				</field>
+				<field id="length" type="text" sortOrder="42" showInWebsite="1" showInStore="1" showInDefault="1" translate="label">
+					<label>Default Length</label>
+					<validate>required-entry validate-number</validate>
+					<frontend_class>validate-number required-entry</frontend_class>
+				</field>
+				<field id="width" type="text" sortOrder="42" showInWebsite="1" showInStore="1" showInDefault="1" translate="label">
+					<label>Default Width</label>
+					<validate>required-entry validate-number</validate>
+					<frontend_class>validate-number required-entry</frontend_class>
+				</field>
+				<field id="height" type="text" sortOrder="42" showInWebsite="1" showInStore="1" showInDefault="1" translate="label">
+					<label>Default Height</label>
+					<validate>required-entry validate-number</validate>
+					<frontend_class>validate-number required-entry</frontend_class>
+				</field>
+				<field id="sallowspecific" type="select" sortOrder="60" showInWebsite="1" showInStore="1" showInDefault="1" translate="label">
+					<label>Ship to Applicable Countries</label>
+					<frontend_class>shipping-applicable-country</frontend_class>
+					<source_model>Magento\Shipping\Model\Config\Source\Allspecificcountries</source_model>
+				</field>
+				<field id="specificcountry" type="multiselect" sortOrder="70" showInWebsite="1" showInStore="1" showInDefault="1" translate="label">
+					<label>Ship to Specific Countries</label>
+					<can_be_empty>1</can_be_empty>
+					<source_model>Magento\Directory\Model\Config\Source\Country</source_model>
+				</field>
+				<field id="rate_csv_file" translate="label" type="file" sortOrder="29" showInDefault="0" showInWebsite="1" showInStore="0">
+					<label>Upload CSV File</label>
+					<backend_model>Mubarik\WeightVolumeDimensionShipping\Model\Config\Backend\CsvUpload</backend_model>
+					<frontend_model>Mubarik\WeightVolumeDimensionShipping\Block\Adminhtml\System\Config\Form\Field\File</frontend_model>
+				</field>
+				<field id="export_sample_csv" translate="label" type="button" sortOrder="30" showInDefault="0" showInWebsite="1" showInStore="0">
+					<label>Export Current Rate Sheet</label>
+					<frontend_model>Mubarik\WeightVolumeDimensionShipping\Block\Adminhtml\System\Config\ExportCsvButton</frontend_model>
+				</field>
+				<field id="box_config" translate="label" type="textarea" sortOrder="20" showInDefault="1" showInWebsite="1" showInStore="1">
+                    <label>Box Configuration</label>
+                    <comment><![CDATA[Enter box configs in format:<br/>BoxName|LxWxH|Weight<br/>Example:<br/>CAJA CHICA|30x30x30|30]]></comment>
+                </field>
+				<field id="show_sku_in_box_summary" translate="label" type="select" sortOrder="79" showInDefault="1" showInWebsite="1" showInStore="1">
+					<label>Show SKU Details in Box Summary</label>
+					<source_model>Magento\Config\Model\Config\Source\Yesno</source_model>
+				</field>
+				<field id="specificerrmsg" type="textarea" sortOrder="80" showInWebsite="1" showInStore="1" showInDefault="1" translate="label">
+					<label>Displayed Error Message</label>
+				</field>
+			</group>
+		</section>
+	</system>
+</config>

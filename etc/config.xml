@@ -1,0 +1,26 @@
+<?xml version="1.0" ?>
+<config xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="urn:magento:module:Magento_Store:etc/config.xsd">
+	<default>
+		<carriers>
+			<WeightVolumeDimensionShipping>
+				<model>Mubarik\WeightVolumeDimensionShipping\Model\Carrier\WeightVolumeDimensionShipping</model>
+				<active>0</active>
+				<title>Mubarik Shipping</title>
+				<name>WeightVolumeDimensionShipping</name>
+				<price>0.00</price>
+				<width>5</width>
+				<height>5</height>
+				<length>5</length>
+				<specificerrmsg>This shipping method is not available. To use this shipping method, please contact us.</specificerrmsg>
+				<sallowspecific>0</sallowspecific>
+				<sort_order>20</sort_order>
+				<box_config><![CDATA[
+caja_chica|30x30x30|25
+caja_grande|55x55x55|26
+pallet_chico|120x120x150|500
+pallet_grande|120x120x180|1000
+                ]]></box_config>
+			</WeightVolumeDimensionShipping>
+		</carriers>
+	</default>
+</config>

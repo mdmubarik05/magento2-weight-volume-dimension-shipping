@@ -1,0 +1,556 @@
+<?php
+namespace Mubarik\WeightVolumeDimensionShipping\Model\Carrier;
+
+use Magento\Quote\Model\Quote\Address\RateRequest;
+use Magento\Shipping\Model\Rate\ResultFactory;
+use Magento\Quote\Model\Quote\Address\RateResult\MethodFactory;
+use Magento\Shipping\Model\Carrier\AbstractCarrier;
+use Magento\Shipping\Model\Carrier\CarrierInterface;
+use Psr\Log\LoggerInterface;
+use Magento\Framework\App\Filesystem\DirectoryList;
+use Magento\Framework\Filesystem;
+use Magento\Framework\App\Config\ScopeConfigInterface;
+use Magento\Catalog\Api\ProductRepositoryInterface;
+use Mubarik\WeightVolumeDimensionShipping\Logger\Logger as PFShippingLogger;
+use Magento\Quote\Model\Quote\Address\RateResult\ErrorFactory;
+use Magento\Checkout\Model\Session;
+use Magento\Store\Model\StoreManagerInterface;
+use Magento\Store\Model\ScopeInterface;
+
+class WeightVolumeDimensionShipping extends AbstractCarrier implements CarrierInterface
+{
+    /**
+     * @var string
+     */
+    protected $_code = 'WeightVolumeDimensionShipping';
+
+    /**
+     * @var array
+     */
+    private $memoization = [];
+
+    /**
+     * @var array
+     */
+    private $rateCache = [];
+
+    /**
+     * @var ResultFactory
+     */
+    protected $_rateResultFactory;
+
+    /**
+     * @var MethodFactory
+     */
+    protected $_rateMethodFactory;
+
+    /**
+     * @var Filesystem
+     */
+    protected $_filesystem;
+
+    /**
+     * @var LoggerInterface
+     */
+    protected $logger;
+
+    /**
+     * @var ScopeConfigInterface
+     */
+    protected $scopeConfig;
+
+    /**
+     * @var PFShippingLogger
+     */
+    protected $pfshippingLogger;
+
+    /**
+     * @var ProductRepositoryInterface
+     */
+    protected $productRepository;
+
+    /**
+     * @var Session
+     */
+    protected $checkoutSession;
+
+    /**
+     * @var StoreManagerInterface
+     */
+    protected $storeManager;
+
+
+    /**
+     * __construct function
+     *
+     * @param ScopeConfigInterface $scopeConfig
+     * @param ErrorFactory $rateErrorFactory
+     * @param LoggerInterface $logger
+     * @param ResultFactory $rateResultFactory
+     * @param MethodFactory $rateMethodFactory
+     * @param Filesystem $filesystem
+     * @param ProductRepositoryInterface $productRepository
+     * @param PFShippingLogger $pfshippingLogger
+     * @param Session $checkoutSession
+     * @param StoreManagerInterface $storeManager
+     * @param array $data
+     */
+    public function __construct(
+        ScopeConfigInterface $scopeConfig,
+        ErrorFactory $rateErrorFactory,
+        LoggerInterface $logger,
+        ResultFactory $rateResultFactory,
+        MethodFactory $rateMethodFactory,
+        Filesystem $filesystem,
+        ProductRepositoryInterface $productRepository,
+        PFShippingLogger $pfshippingLogger,
+        Session $checkoutSession,
+        StoreManagerInterface $storeManager,
+        array $data = []
+    ) {
+        $this->scopeConfig = $scopeConfig;
+        $this->_rateResultFactory = $rateResultFactory;
+        $this->_rateMethodFactory = $rateMethodFactory;
+        $this->_filesystem = $filesystem;
+        $this->logger = $logger;
+        $this->productRepository = $productRepository;
+        $this->pfshippingLogger = $pfshippingLogger;
+        $this->checkoutSession = $checkoutSession;
+        $this->storeManager = $storeManager;
+        parent::__construct($scopeConfig, $rateErrorFactory, $logger, $data);
+    }
+
+    /**
+     * collectRates function
+     *
+     * @param RateRequest $request
+     * @return void
+     */
+    public function collectRates(RateRequest $request)
+    {
+        $this->logger->info('--- Starting rate collection ---');
+        if (!$this->getConfigFlag('active')) {
+            $this->logger->info('Shipping method is inactive.');
+            return false;
+        }
+
+        $items = $request->getAllItems();
+        $allItems = [];
+
+        foreach ($items as $item) {
+            if ($item->getProduct()->isVirtual()) continue;
+
+            $qty = $item->getQty();
+            $product = $item->getProduct();
+            $dimensions = $this->getProductDimensionById($product->getId());
+            $weight = $item->getWeight() ?: 0;
+            
+            $this->logger->info("Product ID: {$product->getId()}, Qty: {$qty}, Weight: {$weight}, Dimensions: " . json_encode($dimensions));
+
+            for ($i = 0; $i < $qty; $i++) {
+                $allItems[] = [
+                    'sku'   => $product->getSKU(),
+                    'length' => $dimensions['length'],
+                    'width' => $dimensions['width'],
+                    'height' => $dimensions['height'],
+                    'weight' => $weight
+                ];
+            }
+        }
+        
+        $boxConditions = $this->getBoxConditions();
+
+        $this->logger->info('Box conditions: ' . json_encode($boxConditions));
+
+        list($finalCost, $bestCombination) = $this->tryPackingGreedy($allItems, $boxConditions, $request);
+
+        if (!is_numeric($finalCost) || $finalCost <= 0 || empty($bestCombination)) {
+            $this->logger->warning('Greedy packing failed or invalid cost. No shipping method returned.');
+            return false;
+        }
+
+        // Set the box selection in session, to get in observer and save in order comments.
+        $this->checkoutSession->setDimbasedSelectedBox($bestCombination);
+
+        if ($finalCost <= 0) {
+            $this->logger->info('Final shipping cost is zero, not showing method.');
+            return false;
+        }
+
+        $result = $this->_rateResultFactory->create();
+        $method = $this->_rateMethodFactory->create();
+
+        $method->setCarrier($this->_code);
+        $method->setCarrierTitle($this->getConfigData('title'));
+        $method->setMethod('WeightVolumeDimensionShipping');
+        $method->setMethodTitle($this->getConfigData('name'));
+        $method->setPrice($finalCost);
+        $method->setCost($finalCost);
+
+        $result->append($method);
+        return $result;
+    }
+
+    protected function getRateFromCsv(
+        $length,
+        $width,
+        $height,
+        $weight,
+        $postcode = null,
+        &$boxName = null,
+        $countryId = null,
+        $regionCode = null,
+        $retry = true
+    ) {
+        /*
+         * Parses your uploaded CSV file only once per destination combo (caching via $rateCache).
+         * Matches CSV rows by: Country, State/Region, ZIP code (or * wildcard)
+         * 
+         * Once a matching row is found:
+         * Box rates are stored (e.g., CAJA CHICA, CAJA GRANDE, etc.)
+         * Rate for the matched box is returned.
+         * 
+         * Handles * as a wildcard for ZIP codes.
+         * Also includes a retry flag to avoid infinite recursion if the rate is not found initially.
+         * 
+         */
+
+        $countryId = strtoupper(trim(preg_replace('/\s+/', '', $countryId ?? '')));
+        $regionCode = strtoupper(trim(preg_replace('/\s+/', '', $regionCode ?? '')));
+        $postcode = trim($postcode ?? '');
+
+        $cacheKey = "{$countryId}_{$regionCode}_{$postcode}";
+
+        if (isset($this->rateCache[$cacheKey])) {
+            foreach ($this->getBoxConditions() as $box => $limits) {
+                if (
+                    $length <= $limits['l'] &&
+                    $width <= $limits['w'] &&
+                    $height <= $limits['h'] &&
+                    $weight <= $limits['wt']
+                ) {
+                    if (
+                        isset($this->rateCache[$cacheKey][$box]) &&
+                        $length <= $limits['l'] &&
+                        $width <= $limits['w'] &&
+                        $height <= $limits['h'] &&
+                        $weight <= $limits['wt']
+                    ) {
+                        $boxName = $box;
+                        return $this->rateCache[$cacheKey][$box];
+                    }
+                }
+            }
+            return null;
+        }
+        $storeManager = $this->storeManager;
+        $websiteCode = $storeManager->getWebsite()->getCode();
+        // Not in cache, try to load
+        $mediaDir = $this->_filesystem->getDirectoryRead(DirectoryList::MEDIA);
+        $fileName = $this->scopeConfig->getValue('carriers/WeightVolumeDimensionShipping/rate_csv_file',
+                    ScopeInterface::SCOPE_WEBSITES,
+                    $websiteCode
+                );
+        $this->logger->info("CSV filename configured:::". $fileName);
+        if (empty($fileName)) {
+            $this->logger->error('CSV filename not configured.');
+            return null;
+        }
+
+        $csvFile = $mediaDir->getAbsolutePath('WeightVolumeDimensionShipping/' . $fileName);
+
+        // Ensure this is a file
+        if (!is_file($csvFile)) {
+            $this->logger->error("Invalid file path: $csvFile (Not a file)");
+            return null;
+        }
+
+        if (!file_exists($csvFile)) return null;
+
+        if (($handle = fopen($csvFile, 'r')) !== false) {
+            $header = fgetcsv($handle);
+            while (($row = fgetcsv($handle)) !== false) {
+                $rowCountry = strtoupper(trim(preg_replace('/\s+/', '', $row[0])));
+                $rowState = strtoupper(trim(preg_replace('/\s+/', '', $row[1])));
+                $rowZip = trim($row[2]);
+
+                if (
+                    $rowCountry === $countryId &&
+                    $rowState === $regionCode &&
+                    ($rowZip === '*' || $rowZip === $postcode)
+                ) {
+                    $rateRow = [];
+                    foreach ($header as $i => $colName) {
+                        $normalized = strtolower(trim($colName));
+                        $normalized = str_replace(' ', '_', $normalized);
+                        if (in_array($normalized, ['country', 'state', 'zipcode'])) continue;
+                        $rateRow[$normalized] = (float) str_replace(',', '', $row[$i] ?? 0);
+                    }
+
+                    $this->rateCache[$cacheKey] = $rateRow;
+                    break;
+                }
+            }
+            fclose($handle);
+        }
+
+        // Retry lookup ONLY ONCE
+        if ($retry) {
+            return $this->getRateFromCsv(
+                $length,
+                $width,
+                $height,
+                $weight,
+                $postcode,
+                $boxName,
+                $countryId,
+                $regionCode,
+                false // Don't retry again
+            );
+        }
+
+        return null;
+    }
+
+    /**
+     * get Product Dimension By Id function
+     *
+     * @param int $productId
+     * @return void
+     */
+    public function getProductDimensionById($productId)
+    {
+        /*
+         * Fetches dimensions (largo_caja, ancho_caja, altura_caja) from the product.
+         * Falls back to default config if product values are missing.
+         */
+        try {
+            $product = $this->productRepository->getById($productId);
+            $length = $product->getData('largo_caja') ?: $this->getConfigData('length');
+            $width  = $product->getData('ancho_caja') ?: $this->getConfigData('width');
+            $height = $product->getData('altura_caja') ?: $this->getConfigData('height');
+
+            return [
+                'length' => (float) $length,
+                'width'  => (float) $width,
+                'height' => (float) $height,
+            ];
+        } catch (\Magento\Framework\Exception\NoSuchEntityException $e) {
+            return [
+                'length' => $this->getConfigData('length'),
+                'width'  => $this->getConfigData('width'),
+                'height' => $this->getConfigData('height'),
+            ];
+        }
+    }
+
+    /**
+     * getBoxConditions function
+     * 
+     * Parses the box configuration from system settings (box_config textarea).
+     *
+     * @return void
+     */
+    protected function getBoxConditions()
+    {
+        $raw = $this->scopeConfig->getValue('carriers/WeightVolumeDimensionShipping/box_config');
+        $boxes = [];
+        if (!$raw) return [];
+
+        $lines = explode("\n", trim($raw));
+        foreach ($lines as $line) {
+            $line = trim($line);
+            if (!$line || strpos($line, '|') === false) continue;
+
+            list($name, $dims, $weight) = array_map('trim', explode('|', $line));
+            if (preg_match('/^(\d+)[xX](\d+)[xX](\d+)$/', $dims, $matches)) {
+                $boxes[$name] = [
+                    'l' => (int)$matches[1],
+                    'w' => (int)$matches[2],
+                    'h' => (int)$matches[3],
+                    'wt' => (float)$weight,
+                ];
+            }
+        }
+        return $boxes;
+    }
+
+    /**
+     * getAllowedMethods function
+     *
+     * @return void
+     */
+    public function getAllowedMethods()
+    {
+        return [$this->_code => $this->getConfigData('name')];
+    }
+
+    /**
+     * Try Packing Greedy function
+     *
+     * @param array $items
+     * @param array $boxConditions
+     * @param object $request
+     * @return void
+     */
+    private function tryPackingGreedy(array $items, array $boxConditions, $request)
+    {
+        if (empty($items)) return [null, []];
+
+        // Flatten all items into a single list with quantities
+        $flatItems = [];
+        foreach ($items as $item) {
+            $qty = $item['qty'] ?? 1;
+            for ($i = 0; $i < $qty; $i++) {
+                $flatItems[] = $item;
+            }
+        }
+
+        // Sort boxes from largest to smallest (by volume)
+        uasort($boxConditions, function ($a, $b) {
+            return ($a['l'] * $a['w'] * $a['h']) <=> ($b['l'] * $b['w'] * $b['h']);
+        });
+
+        $packedBoxes = [];
+        $totalCost = 0;
+
+        while (!empty($flatItems)) {
+            $boxPacked = false;
+
+            foreach ($boxConditions as $boxName => $boxLimit) {
+                $remainingL = $boxLimit['l'];
+                $remainingW = $boxLimit['w'];
+                $remainingH = $boxLimit['h'];
+                $remainingWeight = $boxLimit['wt'];
+
+                $boxItems = [];
+                $boxSkus = [];
+                $boxWeight = 0;
+
+                // For simplicity: assume we can "stack" all items vertically into box height
+                foreach ($flatItems as $key => $item) {
+                    $itemL = $item['length'];
+                    $itemW = $item['width'];
+                    $itemH = $item['height'];
+                    $itemWeight = $item['weight'];
+                    $sku = $item['sku'] ?? 'UNKNOWN';
+
+                    // Check if item fits individually and fits remaining box space/weight
+                    if (
+                        $itemL <= $boxLimit['l'] &&
+                        $itemW <= $boxLimit['w'] &&
+                        $itemH <= $remainingH &&
+                        $itemWeight <= $remainingWeight
+                    ) {
+                        $boxItems[] = $item;
+                        $boxSkus[] = $sku;
+                        $boxWeight += $itemWeight;
+                        $remainingH -= $itemH;
+                        $remainingWeight -= $itemWeight;
+                        unset($flatItems[$key]); // Remove item from unprocessed list
+                    }
+                }
+
+                if (!empty($boxItems)) {
+                    $boxLabel = null;
+                    $boxCost = $this->getRateFromCsv(
+                        $boxLimit['l'],
+                        $boxLimit['w'],
+                        $boxLimit['h'],
+                        $boxWeight,
+                        $request->getDestPostcode(),
+                        $boxLabel,
+                        $request->getDestCountryId(),
+                        $request->getDestRegionCode()
+                    );
+
+                    if ($boxCost === null) return [null, []];
+
+                    $totalCost += $boxCost;
+
+                    $packedBoxes[] = [
+                        'box_name' => $boxName,
+                        'length' => $boxLimit['l'],
+                        'width' => $boxLimit['w'],
+                        'height' => $boxLimit['h'],
+                        'weight' => $boxWeight,
+                        'skus' => $boxSkus,
+                    ];
+
+                    $boxPacked = true;
+                    break; // go to next box with remaining items
+                }
+            }
+
+            if (!$boxPacked) {
+                // Couldn't fit remaining items in any box
+                return [null, []];
+            }
+        }
+
+        // Check config and return appropriate summary
+        $showSkuDetails = $this->scopeConfig->isSetFlag('carriers/WeightVolumeDimensionShipping/show_sku_in_box_summary');
+        $summary = $showSkuDetails
+            ? $this->formatPackedBoxSummary($packedBoxes)
+            : $this->formatPackedBoxTypeSummary($packedBoxes);
+
+        return [$totalCost, $summary];
+    }
+
+
+    /**
+     * formatPackedBoxSummary function
+     *
+     * @param array $packedBoxes
+     * @return string
+     */
+    private function formatPackedBoxSummary(array $packedBoxes): string
+    {
+        $summary = [];
+
+        foreach ($packedBoxes as $index => $box) {
+            $boxNumber = $index + 1;
+            $boxName = strtoupper(str_replace('_', ' ', $box['box_name']));
+
+            // Group and count SKUs
+            $skuCounts = array_count_values($box['skus']);
+
+            // Format as SKU x Qty
+            $skuParts = [];
+            foreach ($skuCounts as $sku => $qty) {
+                $skuParts[] = "{$sku} x {$qty}";
+            }
+
+            $skuList = implode(', ', $skuParts);
+            // Add bold for box number and SKU label
+            $summary[] = "BOX-{$boxNumber}: {$boxName}, SKU'S [{$skuList}]";
+        }
+
+        return implode(" ", $summary);
+    }
+
+    private function formatPackedBoxTypeSummary(array $packedBoxes): string
+    {
+        $boxCounts = [];
+
+        foreach ($packedBoxes as $box) {
+            $boxName = $box['box_name'];
+
+            // Normalize to label format (e.g., "Pallet Grande")
+            $label = ucwords(str_replace('_', ' ', $boxName));
+
+            if (!isset($boxCounts[$label])) {
+                $boxCounts[$label] = 0;
+            }
+            $boxCounts[$label]++;
+        }
+
+        $summaryParts = [];
+        foreach ($boxCounts as $label => $count) {
+            $summaryParts[] = "{$count}x{$label}";
+        }
+
+        return implode(', ', $summaryParts);
+    }
+
+}
